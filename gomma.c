@@ -1,0 +1,200 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <regex.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef GOMMA_ORIGIN
+#define GOMMA_ORIGIN "https://gm.hehexd.fi"
+#endif
+#define GOMMA_URL GOMMA_ORIGIN "/"
+#define RESPONSE_LIMIT (4 * 1024 * 1024)
+
+static char *request(char *const args[])
+{
+    int output[2];
+    if (pipe(output) < 0) {
+        perror("pipe");
+        return NULL;
+    }
+    pid_t child = fork();
+    if (child == 0) {
+        close(output[0]);
+        if (dup2(output[1], STDOUT_FILENO) < 0)
+            _exit(126);
+        if (output[1] != STDOUT_FILENO)
+            close(output[1]);
+        execvp(args[0], args);
+        perror(args[0]);
+        _exit(127);
+    }
+    close(output[1]);
+    if (child < 0) {
+        perror("fork");
+        close(output[0]);
+        return NULL;
+    }
+
+    char *body = malloc(RESPONSE_LIMIT + 1);
+    size_t used = 0;
+    int complete = 0;
+    if (body) {
+        while (used < RESPONSE_LIMIT + 1) {
+            ssize_t count = read(output[0], body + used, RESPONSE_LIMIT + 1 - used);
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count <= 0) {
+                complete = count == 0;
+                break;
+            }
+            used += (size_t)count;
+        }
+    }
+    close(output[0]);
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (!complete || waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) {
+        free(body);
+        return NULL;
+    }
+    body[used] = '\0';
+    return body;
+}
+
+static char *capture(const char *html, const char *pattern)
+{
+    regex_t regex;
+    if (regcomp(&regex, pattern, REG_EXTENDED | REG_ICASE) != 0)
+        return NULL;
+    regmatch_t matches[2];
+    int found = regexec(&regex, html, 2, matches, 0) == 0;
+    regfree(&regex);
+    if (!found)
+        return NULL;
+    return strndup(html + matches[1].rm_so, matches[1].rm_eo - matches[1].rm_so);
+}
+
+static char *file_field(const char *path)
+{
+    /* curl's multipart grammar accepts double-quoted paths with escapes. */
+    const char prefix[] = "file[]=@\"";
+    size_t length = strlen(path);
+    char *field = malloc(sizeof prefix + 2 * length + 4);
+    if (!field)
+        return NULL;
+    char *out = field + strlen(prefix);
+    memcpy(field, prefix, strlen(prefix));
+    if (path[0] != '/') {
+        *out++ = '.';
+        *out++ = '/';
+    }
+    for (const char *p = path; *p; ++p) {
+        if (*p == '\\' || *p == '"')
+            *out++ = '\\';
+        *out++ = *p;
+    }
+    *out++ = '"';
+    *out = '\0';
+    return field;
+}
+
+static int upload(const char *path, const char *name)
+{
+    char cookies[] = "/tmp/gomma-cookies-XXXXXX";
+    int fd = mkstemp(cookies);
+    if (fd < 0) {
+        perror("Creating cookie jar");
+        return 1;
+    }
+    close(fd);
+
+    int result = 1;
+    char *token = NULL;
+    char *file = NULL;
+    char *name_field = NULL;
+    char *get[] = {
+        "curl", "-q", "-fsS", "--connect-timeout", "15", "--max-time", "30",
+        "--cookie-jar", cookies, GOMMA_URL, NULL
+    };
+    char *html = request(get);
+    if (!html) {
+        fputs("Could not retrieve Gömma's upload form.\n", stderr);
+        goto done;
+    }
+    token = capture(html,
+        "<input[[:space:]][^>]*name=[\"']csrfmiddlewaretoken[\"'][^>]*"
+        "value=[\"']([[:alnum:]]+)[\"']");
+    free(html);
+    if (!token) {
+        fputs("Gömma's upload form did not contain a CSRF token.\n", stderr);
+        goto done;
+    }
+
+    char csrf_field[128];
+    file = file_field(path);
+    name_field = malloc(sizeof "name=" + strlen(name));
+    int size = snprintf(csrf_field, sizeof csrf_field, "csrfmiddlewaretoken=%s", token);
+    if (!file || !name_field || size < 0 || (size_t)size >= sizeof csrf_field) {
+        fputs("Could not prepare multipart form.\n", stderr);
+        goto done;
+    }
+    sprintf(name_field, "name=%s", name);
+    char *post[] = {
+        "curl", "-q", "-fsS", "--connect-timeout", "15", "--max-time", "600",
+        "--cookie", cookies, "--referer", GOMMA_URL, "--header", "Origin: " GOMMA_ORIGIN,
+        "--form-string", csrf_field, "--form", file,
+        "--form-string", name_field, "--form-string", "upload=Upload", GOMMA_URL, NULL
+    };
+    html = request(post);
+    if (!html) {
+        fputs("Gömma upload request failed.\n", stderr);
+        goto done;
+    }
+    char *link = capture(html,
+        "https?://gm[.]hehexd[.]fi/f/([[:alnum:]_.~%-]+)");
+    if (!link)
+        link = capture(html, "href=[\"']/f/([[:alnum:]_.~%-]+)[\"']");
+    free(html);
+    if (link) {
+        printf("%sf/%s\n", GOMMA_URL, link);
+        free(link);
+        result = 0;
+    } else {
+        fputs("Gömma's response did not contain an uploaded file link.\n", stderr);
+    }
+
+done:
+    unlink(cookies);
+    free(token);
+    free(file);
+    free(name_field);
+    return result;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "--help") == 0) {
+        printf("Usage: %s <file> [name]\n", argv[0]);
+        return 0;
+    }
+    if (argc < 2 || argc > 3) {
+        fprintf(stderr, "Usage: %s <file> [name]\n", argv[0]);
+        return 1;
+    }
+
+    const char *path = argv[1];
+    struct stat info;
+    if (stat(path, &info) < 0 || !S_ISREG(info.st_mode) || access(path, R_OK) < 0) {
+        fprintf(stderr, "Expected a readable regular file: %s\n", path);
+        return 1;
+    }
+    return upload(path, argc == 3 ? argv[2] : "");
+}
