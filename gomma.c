@@ -1,3 +1,7 @@
+/*
+ * This C17 program uses POSIX processes, file descriptors, and a filesystem.
+ * Enable the POSIX declarations before including any system headers.
+ */
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
@@ -13,26 +17,37 @@
 #define GOMMA_ORIGIN "https://gm.hehexd.fi"
 #endif
 #define GOMMA_URL GOMMA_ORIGIN "/"
+/* Size limit for the HTML response held in RAM. curl reads the upload from disk. */
 #define RESPONSE_LIMIT (4 * 1024 * 1024)
 
+/*
+ * Run curl with a NULL-terminated argument vector and capture its stdout.
+ * The caller owns the returned heap buffer. NULL indicates failure.
+ */
 static char *request(char *const args[])
 {
+    /* A pipe has a read descriptor at index 0 and a write descriptor at index 1. */
     int output[2];
     if (pipe(output) < 0) {
         perror("pipe");
         return NULL;
     }
+    /* fork returns 0 in the child, its PID in the parent, or -1 on failure. */
     pid_t child = fork();
     if (child == 0) {
+        /* Route stdout into the pipe. stderr still goes to the caller's stderr. */
         close(output[0]);
         if (dup2(output[1], STDOUT_FILENO) < 0)
             _exit(126);
         if (output[1] != STDOUT_FILENO)
             close(output[1]);
+        /* execvp searches PATH and passes each argument directly to curl. */
         execvp(args[0], args);
+        /* Execution reaches here only if execvp fails. _exit skips stdio flushing. */
         perror(args[0]);
         _exit(127);
     }
+    /* EOF becomes visible once every copy of the pipe's write end is closed. */
     close(output[1]);
     if (child < 0) {
         perror("fork");
@@ -40,12 +55,18 @@ static char *request(char *const args[])
         return NULL;
     }
 
+    /*
+     * Drain the pipe before waiting. A child writing to a full pipe blocks
+     * until the parent reads. The extra byte lets us detect oversized HTML
+     * and gives an in-limit response room for a C string terminator.
+     */
     char *body = malloc(RESPONSE_LIMIT + 1);
     size_t used = 0;
     int complete = 0;
     if (body) {
         while (used < RESPONSE_LIMIT + 1) {
             ssize_t count = read(output[0], body + used, RESPONSE_LIMIT + 1 - used);
+            /* A signal can interrupt a read. Retry it. A zero count means EOF. */
             if (count < 0 && errno == EINTR)
                 continue;
             if (count <= 0) {
@@ -56,6 +77,7 @@ static char *request(char *const args[])
         }
     }
     close(output[0]);
+    /* Reap the child even if allocation or reading failed. */
     int status;
     pid_t waited;
     do {
@@ -69,6 +91,10 @@ static char *request(char *const args[])
     return body;
 }
 
+/*
+ * Extract the first parenthesized group. regexec gives byte offsets into
+ * the HTML, and strndup makes an owned copy that outlives that buffer.
+ */
 static char *capture(const char *html, const char *pattern)
 {
     regex_t regex;
@@ -84,7 +110,11 @@ static char *capture(const char *html, const char *pattern)
 
 static char *file_field(const char *path)
 {
-    /* curl's multipart grammar accepts double-quoted paths with escapes. */
+    /*
+     * curl interprets @ as a file reference. Quote the path in curl's form
+     * syntax so characters such as commas and semicolons stay in the path.
+     * Each input byte can take up to two output bytes after escaping.
+     */
     const char prefix[] = "file[]=@\"";
     size_t length = strlen(path);
     char *field = malloc(sizeof prefix + 2 * length + 4);
@@ -92,6 +122,7 @@ static char *file_field(const char *path)
         return NULL;
     char *out = field + strlen(prefix);
     memcpy(field, prefix, strlen(prefix));
+    /* Prefix relative paths so a file named "-" is passed as "./-". */
     if (path[0] != '/') {
         *out++ = '.';
         *out++ = '/';
@@ -108,6 +139,10 @@ static char *file_field(const char *path)
 
 static int upload(const char *path, const char *name)
 {
+    /*
+     * mkstemp replaces the Xs with a unique suffix and creates a private file.
+     * Close our descriptor because both curl processes access it by pathname.
+     */
     char cookies[] = "/tmp/gomma-cookies-XXXXXX";
     int fd = mkstemp(cookies);
     if (fd < 0) {
@@ -116,10 +151,12 @@ static int upload(const char *path, const char *name)
     }
     close(fd);
 
+    /* Keep a failure default and let all later error paths share cleanup. */
     int result = 1;
     char *token = NULL;
     char *file = NULL;
     char *name_field = NULL;
+    /* The form GET returns a hidden CSRF token and sets the CSRF cookie. */
     char *get[] = {
         "curl", "-q", "-fsS", "--connect-timeout", "15", "--max-time", "30",
         "--cookie-jar", cookies, GOMMA_URL, NULL
@@ -129,6 +166,7 @@ static int upload(const char *path, const char *name)
         fputs("Could not retrieve Gömma's upload form.\n", stderr);
         goto done;
     }
+    /* Match the current form markup, where name precedes value. */
     token = capture(html,
         "<input[[:space:]][^>]*name=[\"']csrfmiddlewaretoken[\"'][^>]*"
         "value=[\"']([[:alnum:]]+)[\"']");
@@ -140,6 +178,7 @@ static int upload(const char *path, const char *name)
 
     char csrf_field[128];
     file = file_field(path);
+    /* sizeof the literal includes the terminator needed by the full string. */
     name_field = malloc(sizeof "name=" + strlen(name));
     int size = snprintf(csrf_field, sizeof csrf_field, "csrfmiddlewaretoken=%s", token);
     if (!file || !name_field || size < 0 || (size_t)size >= sizeof csrf_field) {
@@ -147,6 +186,10 @@ static int upload(const char *path, const char *name)
         goto done;
     }
     sprintf(name_field, "name=%s", name);
+    /*
+     * Send the saved cookie and hidden token together. --form-string sends
+     * values literally. --form lets curl open the file and encode the part.
+     */
     char *post[] = {
         "curl", "-q", "-fsS", "--connect-timeout", "15", "--max-time", "600",
         "--cookie", cookies, "--referer", GOMMA_URL, "--header", "Origin: " GOMMA_ORIGIN,
@@ -158,6 +201,7 @@ static int upload(const char *path, const char *name)
         fputs("Gömma upload request failed.\n", stderr);
         goto done;
     }
+    /* HTTP success can still contain a form error. Look for an actual link. */
     char *link = capture(html,
         "https?://gm[.]hehexd[.]fi/f/([[:alnum:]_.~%-]+)");
     if (!link)
@@ -172,6 +216,7 @@ static int upload(const char *path, const char *name)
     }
 
 done:
+    /* free(NULL) is safe for fields an earlier failure left unallocated. */
     unlink(cookies);
     free(token);
     free(file);
@@ -191,6 +236,10 @@ int main(int argc, char **argv)
     }
 
     const char *path = argv[1];
+    /*
+     * Check for a readable regular file before making any network request.
+     * Short-circuit evaluation keeps us from reading info if stat fails.
+     */
     struct stat info;
     if (stat(path, &info) < 0 || !S_ISREG(info.st_mode) || access(path, R_OK) < 0) {
         fprintf(stderr, "Expected a readable regular file: %s\n", path);
